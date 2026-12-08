@@ -118,17 +118,33 @@ class Outbox {
 const isNetErr = e => !navigator.onLine || /failed to fetch|networkerror|load failed|network request failed|network connection/i.test(String((e && e.message) || e));
 const USER_KEY = 'fredon.user';
 
+// Retour d'un lien de confirmation : Supabase met la session (ou l'erreur) après le # de l'adresse.
+// On la lit ici plutôt que de laisser Supabase le faire : l'appli efface l'adresse dès le démarrage, aucun jeton
+// ne reste dans l'historique, et un vieux lien expiré ne déconnecte plus la personne déjà connectée.
+const URL_AUTH = (() => {
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (h.get('access_token') && h.get('refresh_token')) return { access_token: h.get('access_token'), refresh_token: h.get('refresh_token'), type: h.get('type') || '' };
+  const error = h.get('error_code') || h.get('error') || (h.get('error_description') ? 'error' : '');
+  return error ? { error } : null;
+})();
+let urlSession = URL_AUTH && URL_AUTH.access_token ? URL_AUTH : null; // ouverte une seule fois, par le premier client
+
 class CloudStore {
   constructor(cfg) { this.kind = 'cloud'; this.cfg = cfg; this.urls = new Map(); this.pending = new Map(); }
 
   async init() {
     if (!window.supabase) throw new Error('Bibliothèque Supabase non chargée (pas de réseau ?)');
     this.sb = window.supabase.createClient(this.cfg.url, this.cfg.key, {
-      auth: { persistSession: true, autoRefreshToken: true, storageKey: 'fredon.auth' },
+      auth: { persistSession: true, autoRefreshToken: true, storageKey: 'fredon.auth', detectSessionInUrl: false },
       global: { fetch: (...args) => fetch(...args) },
     });
     let user = null;
-    try { const { data } = await this.sb.auth.getSession(); user = data.session?.user || null; } catch {}
+    if (urlSession) {
+      const { access_token, refresh_token } = urlSession;
+      urlSession = null;
+      try { const { data, error } = await this.sb.auth.setSession({ access_token, refresh_token }); if (!error) user = data.user || null; } catch {}
+    }
+    if (!user) try { const { data } = await this.sb.auth.getSession(); user = data.session?.user || null; } catch {}
     // Sans réseau, la session ne peut pas toujours être relue : on se souvient de qui était connecté ici.
     if (user) { try { localStorage.setItem(USER_KEY, JSON.stringify({ id: user.id, email: user.email })); } catch {} }
     else if (!navigator.onLine) { try { user = JSON.parse(localStorage.getItem(USER_KEY)); } catch {} }
@@ -202,9 +218,16 @@ class CloudStore {
       email, password, options: { emailRedirectTo: redirect || location.origin + location.pathname },
     });
     if (error) throw error;
+    // Adresse déjà inscrite et confirmée : Supabase répond sans erreur, mais sans identité et sans envoyer d'e-mail.
+    if (data.user && Array.isArray(data.user.identities) && !data.user.identities.length) throw Object.assign(new Error('Tu as déjà un compte avec cette adresse'), { code: 'user_already_exists' });
     this.user = data.session ? data.user : null;
     if (this.user) await this._openOutbox();
     return !!data.session;
+  }
+  // Renvoie l'e-mail de confirmation d'une inscription, avec le même lien de retour.
+  async resendSignup(email, redirect) {
+    const { error } = await this.sb.auth.resend({ type: 'signup', email, options: { emailRedirectTo: redirect || location.origin + location.pathname } });
+    if (error) throw error;
   }
   async signOut() { await this.sb.auth.signOut(); this.user = null; this.pending = new Map(); try { localStorage.removeItem(USER_KEY); } catch {} }
 
@@ -339,4 +362,4 @@ class CloudStore {
   }
 }
 
-window.FredonStore = { LocalStore, CloudStore, loadConfig, saveConfig, extFor, isNetErr };
+window.FredonStore = { LocalStore, CloudStore, loadConfig, saveConfig, extFor, isNetErr, urlAuth: URL_AUTH };

@@ -1,6 +1,6 @@
 /* Rec. — carnet de vocaux musicaux (nom technique : fredon) */
 (() => {
-const { LocalStore, CloudStore, loadConfig, saveConfig, isNetErr } = window.FredonStore;
+const { LocalStore, CloudStore, loadConfig, saveConfig, isNetErr, urlAuth = null } = window.FredonStore;
 
 const TAG_PRESETS = ['mélodie', 'rythme', 'paroles', 'accords', 'couplet', 'refrain', 'pont', 'intro', 'beat'];
 
@@ -311,6 +311,22 @@ function setStatus(msg) {
 function fail(e, what) {
   console.error(e);
   toast(`${what} : ${e?.message || e}`);
+}
+// Les refus de compte, dits simplement. Adresse pas encore confirmée : on propose de renvoyer l'e-mail.
+function authFail(e, what, cloud, email, redirect) {
+  const code = e?.code || '', msg = String(e?.message || '');
+  if (code === 'email_not_confirmed' || /email not confirmed/i.test(msg)) {
+    toast("Ton adresse n'est pas encore confirmée : touche le lien de l'e-mail reçu.", { label: 'Renvoyer', fn: async () => {
+      try { await cloud.resendSignup(email, redirect); toast(`E-mail renvoyé à ${email}`); }
+      catch (er) { authFail(er, 'Envoi impossible', cloud, email, redirect); }
+    } });
+  } else if (code === 'invalid_credentials' || /invalid login credentials/i.test(msg)) toast('E-mail ou mot de passe incorrect');
+  else if (code === 'user_already_exists' || /already registered/i.test(msg)) toast('Tu as déjà un compte avec cette adresse : connecte-toi.');
+  else if (code === 'email_address_invalid' || /email address .* is invalid/i.test(msg)) toast('Cette adresse e-mail ne semble pas valide');
+  else if (/security purposes|after \d+ seconds/i.test(msg)) toast("Un e-mail vient déjà de partir : attends une minute avant d'en redemander un.");
+  else if (code === 'over_email_send_rate_limit' || /email rate limit/i.test(msg)) toast("Trop d'e-mails envoyés en ce moment : réessaie un peu plus tard.");
+  else if (code === 'over_request_rate_limit' || /rate limit/i.test(msg)) toast("Trop d'essais d'un coup : attends un peu, puis réessaie.");
+  else fail(e, what);
 }
 
 /* ---------------- Rendu ---------------- */
@@ -4605,11 +4621,15 @@ const inviteLink = (code, from = '') => `${location.origin}${location.pathname}?
 const pendingInvite = () => { try { const v = JSON.parse(localStorage.getItem('fredon.invite')); return v && v.code ? v : null; } catch { return null; } };
 const keepInvite = inv => { try { localStorage.setItem('fredon.invite', JSON.stringify(inv)); } catch {} };
 const dropInvite = () => { try { localStorage.removeItem('fredon.invite'); } catch {} };
+// Retour d'un lien de confirmation (lu dans store.js) : 'ok', le code d'une erreur, ou rien.
+const AUTH_RETURN = !urlAuth ? '' : urlAuth.access_token ? 'ok' : urlAuth.error;
+const LINK_ERR = 'Ce lien de confirmation a expiré ou a déjà servi. Connecte-toi avec ton e-mail et ton mot de passe.';
 function catchInvite() {
   const q = new URLSearchParams(location.search);
   const code = (q.get('rejoindre') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
   if (!code) return;
-  keepInvite({ code, from: (q.get('de') || '').slice(0, 30), name: (q.get('moi') || '').slice(0, 30) });
+  const prev = pendingInvite();
+  keepInvite({ code, from: (q.get('de') || '').slice(0, 30), name: (q.get('moi') || '').slice(0, 30), ...(prev && prev.code === code && prev.sent ? { sent: prev.sent } : {}) });
   history.replaceState(null, '', location.pathname);
 }
 async function joinInvite() {
@@ -4624,16 +4644,18 @@ async function joinInvite() {
   } catch (e) { fail(e, 'Impossible de rejoindre le groupe'); }
 }
 // Page d'accueil d'une invitation : qui invite, dans quel groupe, et le strict nécessaire pour entrer.
-async function inviteWelcome() {
+// De retour après l'e-mail de confirmation (lien expiré, ou confirmé dans un autre navigateur) : on ouvre la connexion.
+async function inviteWelcome(linkErr = false) {
   const inv = pendingInvite();
   if (!inv || sheetClose) return;
   let cloud = S.store && S.store.kind === 'cloud' ? S.store : null;
   try { if (!cloud) { cloud = new CloudStore(loadConfig()); await cloud.init(); } }
   catch (e) { fail(e, 'Invitation illisible pour le moment'); return; }
+  if (inv.later && !cloud.user) return; // « plus tard » après l'e-mail : on ne relance pas, la connexion proposera le groupe
   if (isCloud()) {
     const mine = S.groups.find(g => g.code === inv.code);
     if (mine) { dropInvite(); setScope(mine.id); toast(`Tu es déjà dans « ${mine.name} »`); return; }
-    if (inv.name) return joinInvite(); // prénom déjà donné avant l'e-mail de confirmation : on entre directement
+    if (inv.name && !inv.later) return joinInvite(); // prénom déjà donné avant l'e-mail de confirmation : on entre directement
   }
   let info = null;
   try { info = await cloud.inviteInfo(inv.code); } catch {}
@@ -4648,17 +4670,19 @@ async function inviteWelcome() {
     return;
   }
   const from = inv.from || info.admin || '';
-  let mode = cloud.user ? 'join' : 'signup';
+  let mode = cloud.user ? 'join' : inv.sent || linkErr ? 'login' : 'signup';
   let waiting = false;
   const v = await openSheet('<div class="invite"></div>', (sh, close) => {
     const root = sh.querySelector('.invite');
     const draw = () => {
-      const who = root.querySelector('#iWho')?.value ?? lastName();
-      const mail = root.querySelector('#iEmail')?.value ?? '';
+      const who = root.querySelector('#iWho')?.value ?? (inv.name || lastName());
+      const mail = root.querySelector('#iEmail')?.value ?? (inv.sent || '');
+      const back = mode !== 'login' ? '' : linkErr ? 'Ce lien a expiré ou a déjà servi. Ton adresse est peut-être déjà confirmée : connecte-toi.'
+        : inv.sent ? 'Tu as confirmé ton adresse ? Connecte-toi pour entrer dans le groupe.' : '';
       root.innerHTML = `
         <p class="invite-brand">Rec<i>.</i></p>
         <h2>${from ? `<em>${esc(from)}</em> t'invite à rejoindre` : 'Tu es invité à rejoindre'} <em>${esc(info.name)}</em></h2>
-        <p class="sub">Rec. est le carnet d'idées du groupe : chacun enregistre ses idées au téléphone, tout le monde les écoute et ajoute les siennes.</p>
+        <p class="sub">${back || "Rec. est le carnet d'idées du groupe : chacun enregistre ses idées au téléphone, tout le monde les écoute et ajoute les siennes."}</p>
         <label class="label" for="iWho">Ton prénom</label>
         <input class="field" id="iWho" value="${esc(who)}" placeholder="Ex : Léo" autocomplete="given-name" maxlength="30">
         ${mode === 'join' ? '' : `
@@ -4692,13 +4716,15 @@ async function inviteWelcome() {
         if (!email || !pass) { toast('Il manque ton e-mail ou ton mot de passe'); return; }
         if (mode === 'signup' && pass.length < 8) { toast('Choisis un mot de passe de 8 caractères ou plus'); return; }
         const label = go.textContent;
+        const redirect = inviteLink(inv.code, from) + '&moi=' + encodeURIComponent(name);
         go.disabled = true;
         go.textContent = mode === 'signup' ? 'Création du compte…' : 'Connexion…';
         try {
           if (mode === 'signup') {
-            const open = await cloud.signUp(email, pass, inviteLink(inv.code, from) + '&moi=' + encodeURIComponent(name));
+            const open = await cloud.signUp(email, pass, redirect);
             if (!open) {
               waiting = true;
+              keepInvite({ ...inv, name, sent: email }); // revenu ici sans session (lien ouvert ailleurs) : on proposera la connexion
               root.innerHTML = `
                 <p class="invite-brand">Rec<i>.</i></p>
                 <h2>Plus qu'une étape</h2>
@@ -4713,7 +4739,8 @@ async function inviteWelcome() {
         } catch (e) {
           go.disabled = false;
           go.textContent = label;
-          fail(e, mode === 'signup' ? 'Inscription impossible' : 'Connexion impossible');
+          if (e.code === 'user_already_exists') { mode = 'login'; draw(); root.querySelector('#iPass').value = pass; }
+          authFail(e, mode === 'signup' ? 'Inscription impossible' : 'Connexion impossible', cloud, email, redirect);
         }
       };
     };
@@ -4728,8 +4755,9 @@ async function inviteWelcome() {
     } catch (e) { fail(e, 'Impossible de rejoindre le groupe'); }
     return;
   }
-  if (!waiting) dropInvite(); // « plus tard » : on n'insiste pas, le lien pourra être rouvert
-  if (!isCloud()) setStatus(waiting ? 'Confirme ton adresse depuis l\'e-mail reçu, puis reviens ici.' : 'Connecte-toi dans les réglages pour retrouver tes vocaux.');
+  // « plus tard » : on n'insiste pas, le lien pourra être rouvert. Après un e-mail envoyé, l'invitation attend une connexion.
+  if (!waiting) { if (inv.sent && !inv.later) keepInvite({ ...(pendingInvite() || inv), later: true }); else dropInvite(); }
+  if (!isCloud()) setStatus(waiting || inv.sent ? 'Confirme ton adresse depuis l\'e-mail reçu, puis reviens ici.' : 'Connecte-toi dans les réglages pour retrouver tes vocaux.');
 }
 const checkInvite = inviteWelcome;
 
@@ -5187,13 +5215,16 @@ async function openSettings() {
       if (creating && pass.length < 8) { toast('Choisis un mot de passe de 8 caractères ou plus'); return; }
       const btn = creating ? signup : login;
       const label = btn.textContent;
+      const inv = pendingInvite(), who = inv && (inv.name || lastName());
+      const redirect = inv ? inviteLink(inv.code, inv.from) + (who ? '&moi=' + encodeURIComponent(who) : '') : undefined;
       login.disabled = signup.disabled = true;
       btn.textContent = creating ? 'Création…' : 'Connexion…';
+      let cloud = null;
       try {
-        const cloud = new CloudStore({ url, key });
+        cloud = new CloudStore({ url, key });
         await cloud.init();
         if (creating) {
-          const open = await cloud.signUp(email, pass);
+          const open = await cloud.signUp(email, pass, redirect);
           if (!open) {
             login.disabled = signup.disabled = false;
             btn.textContent = label;
@@ -5211,7 +5242,7 @@ async function openSettings() {
       } catch (e) {
         login.disabled = signup.disabled = false;
         btn.textContent = label;
-        fail(e, creating ? 'Création impossible' : 'Connexion impossible');
+        authFail(e, creating ? 'Création impossible' : 'Connexion impossible', cloud, email, redirect);
       }
     };
     if (login) { login.onclick = () => auth(false); signup.onclick = () => auth(true); }
@@ -5552,6 +5583,7 @@ async function boot() {
   const band = new URLSearchParams(location.search).get('groupe');
   if (band) return openPublicPage(band);
   catchInvite();
+  if (urlAuth) history.replaceState(null, '', location.pathname + location.search); // session déjà lue : rien ne reste dans l'historique
   wireUi();
   wireDrag();
   wireFileDrop();
@@ -5561,7 +5593,14 @@ async function boot() {
       const cloud = new CloudStore(cfg);
       const logged = await cloud.init();
       S.store = cloud;
-      if (!logged) { render(); if (pendingInvite()) { inviteWelcome(); return; } setStatus('Connecte-toi dans les réglages pour retrouver tes vocaux.'); openSettings(); return; }
+      if (!logged) {
+        render();
+        const inv = pendingInvite();
+        if (inv && !inv.later) { inviteWelcome(!!AUTH_RETURN); return; }
+        setStatus(AUTH_RETURN ? LINK_ERR : 'Connecte-toi dans les réglages pour retrouver tes vocaux.');
+        openSettings();
+        return;
+      }
     } catch (e) {
       setStatus(`Synchro indisponible (${e.message}). Mode local en attendant.`);
       S.store = new LocalStore();
@@ -5575,6 +5614,7 @@ async function boot() {
   if (S.store.kind === 'local') {
     setStatus('Mode essai : les vocaux restent sur cet appareil. La synchro se règle dans « réglages ».');
   }
+  if (AUTH_RETURN === 'ok' && /^(signup|email)$/.test(urlAuth.type) && isCloud() && !pendingInvite()) toast('Adresse confirmée, bienvenue');
   checkInvite();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     // Nouvelle version publiée : on recharge tout seul, sauf en plein enregistrement ou panneau ouvert.
